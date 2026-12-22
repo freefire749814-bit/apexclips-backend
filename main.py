@@ -18,6 +18,7 @@ app.add_middleware(
 
 OUT_DIR = "./clips"
 os.makedirs(OUT_DIR, exist_ok=True)
+COOKIES_PATH = "/etc/secrets/cookies.txt"
 
 
 class ClipRequest(BaseModel):
@@ -54,7 +55,14 @@ def generate_clip(req: ClipRequest):
     try:
         # Step 1: Video info lena (title & description)
         import yt_dlp
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        info_opts = {
+            "quiet": True,
+            "no_warnings": True,
+        }
+        if os.path.exists(COOKIES_PATH):
+            info_opts["cookiefile"] = COOKIES_PATH
+
+        with yt_dlp.YoutubeDL(info_opts) as ydl:
             info = ydl.extract_info(url, download=False)
             title = info.get("title", "ApexClips Viral Short")
             desc = clean_description(info.get("description", ""))
@@ -68,6 +76,9 @@ def generate_clip(req: ClipRequest):
             "quiet": True,
             "no_warnings": True,
         }
+        if os.path.exists(COOKIES_PATH):
+            ydl_opts["cookiefile"] = COOKIES_PATH
+
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
 
