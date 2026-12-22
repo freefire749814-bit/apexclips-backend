@@ -56,9 +56,10 @@ def generate_clip(req: ClipRequest):
     cookie_file = get_cookie_file()
 
     try:
-        # Step 1: Download video with yt-dlp
+        # Step 1: Download video with yt-dlp (using android,web client to bypass blocks)
         ydl_cmd = [
             "yt-dlp",
+            "--extractor-args", "youtube:player_client=android,web",
             "-f", "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/best",
             "--merge-output-format", "mp4",
             "--no-playlist",
@@ -87,7 +88,6 @@ def generate_clip(req: ClipRequest):
         video_title = lines[0] if lines else "Viral Short Clip"
 
         if not os.path.exists(raw_video):
-            # Fallback if yt-dlp saved with slightly different extension
             found = False
             for f in os.listdir(OUTPUT_DIR):
                 if f.startswith(f"{job_id}_raw"):
