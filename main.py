@@ -1,6 +1,7 @@
 import os
 import re
 import uuid
+import shutil
 import subprocess
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,104 +17,132 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-OUT_DIR = "./clips"
-os.makedirs(OUT_DIR, exist_ok=True)
-COOKIES_PATH = "/etc/secrets/cookies.txt"
+# Output directory
+OUTPUT_DIR = "/tmp/apexclips_outputs"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 
+# Cookie helper: copy read-only Render secret cookie to writable /tmp/cookies.txt
+SECRET_COOKIE_PATH = "/etc/secrets/cookies.txt"
+WRITABLE_COOKIE_PATH = "/tmp/cookies.txt"
+
+def get_cookie_file():
+    if os.path.exists(SECRET_COOKIE_PATH):
+        try:
+            shutil.copy(SECRET_COOKIE_PATH, WRITABLE_COOKIE_PATH)
+            return WRITABLE_COOKIE_PATH
+        except Exception:
+            return None
+    return None
 
 class ClipRequest(BaseModel):
     url: str
     duration: int = 15
 
-
-def clean_description(desc: str) -> str:
-    if not desc:
-        return "#shorts #viral #apexclips"
-    # Links hatana
-    text = re.sub(r"https?://\S+|www\.\S+", "", desc)
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    cleaned = "\n".join(lines[:4])
-    return f"{cleaned}\n#shorts #viral #apexclips"
-
-
 @app.get("/")
-def home():
-    return {"status": "ApexClips Backend is Running!"}
-
+def root():
+    return {"status": "ApexClips Backend is running!"}
 
 @app.post("/generate")
 def generate_clip(req: ClipRequest):
     url = req.url.strip()
-    if "youtube.com" not in url and "youtu.be" not in url:
-        raise HTTPException(status_code=400, detail="Valid YouTube URL daalo")
+    if not url:
+        raise HTTPException(status_code=400, detail="YouTube URL is required")
 
-    dur = max(10, min(60, req.duration))
+    duration = max(5, min(req.duration, 60))
     job_id = str(uuid.uuid4())[:8]
-    raw_path = f"{OUT_DIR}/raw_{job_id}.mp4"
-    clip_path = f"{OUT_DIR}/clip_{job_id}.mp4"
+    raw_video = os.path.join(OUTPUT_DIR, f"{job_id}_raw.mp4")
+    final_video = os.path.join(OUTPUT_DIR, f"{job_id}_short.mp4")
+
+    cookie_file = get_cookie_file()
 
     try:
-        # Step 1: Video info lena (title & description)
-        import yt_dlp
-        info_opts = {
-            "quiet": True,
-            "no_warnings": True,
-        }
-        if os.path.exists(COOKIES_PATH):
-            info_opts["cookiefile"] = COOKIES_PATH
-
-        with yt_dlp.YoutubeDL(info_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            title = info.get("title", "ApexClips Viral Short")
-            desc = clean_description(info.get("description", ""))
-
-        # Step 2: Sirf zaroori hissa download karna (fast & light)
-        ydl_opts = {
-            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
-            "outtmpl": raw_path,
-            "download_sections": [f"*0-{dur}"],
-            "force_keyframes_at_cuts": True,
-            "quiet": True,
-            "no_warnings": True,
-        }
-        if os.path.exists(COOKIES_PATH):
-            ydl_opts["cookiefile"] = COOKIES_PATH
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
-
-        # Step 3: 9:16 vertical crop (720x1280)
-        cmd = [
-            "ffmpeg", "-y", "-i", raw_path,
-            "-vf", "crop=ih*9/16:ih,scale=720:1280",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-            "-c:a", "aac", "-b:a", "128k",
-            "-t", str(dur),
-            clip_path
+        # Step 1: Download video with yt-dlp
+        ydl_cmd = [
+            "yt-dlp",
+            "-f", "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/best",
+            "--merge-output-format", "mp4",
+            "--no-playlist",
+            "--get-title",
+            "--print", "after_move:filepath",
+            "-o", raw_video,
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        if os.path.exists(raw_path):
-            os.remove(raw_path)
+        if cookie_file:
+            ydl_cmd.extend(["--cookies", cookie_file])
 
+        ydl_cmd.append(url)
+
+        result = subprocess.run(
+            ydl_cmd,
+            capture_output=True,
+            text=True,
+            timeout=120
+        )
+
+        if result.returncode != 0:
+            err_msg = result.stderr.strip() or result.stdout.strip() or "yt-dlp failed"
+            raise HTTPException(status_code=500, detail=f"Processing failed: {err_msg}")
+
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        video_title = lines[0] if lines else "Viral Short Clip"
+
+        if not os.path.exists(raw_video):
+            # Fallback if yt-dlp saved with slightly different extension
+            found = False
+            for f in os.listdir(OUTPUT_DIR):
+                if f.startswith(f"{job_id}_raw"):
+                    raw_video = os.path.join(OUTPUT_DIR, f)
+                    found = True
+                    break
+            if not found:
+                raise HTTPException(status_code=500, detail="Downloaded video file not found")
+
+        # Step 2: Crop to 9:16 vertical short using ffmpeg
+        ffmpeg_cmd = [
+            "ffmpeg", "-y",
+            "-i", raw_video,
+            "-t", str(duration),
+            "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "26",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            final_video
+        ]
+
+        ff_result = subprocess.run(
+            ffmpeg_cmd,
+            capture_output=True,
+            text=True,
+            timeout=120
+        )
+
+        if ff_result.returncode != 0 or not os.path.exists(final_video):
+            raise HTTPException(status_code=500, detail=f"FFmpeg error: {ff_result.stderr[-300:]}")
+
+        # Clean up raw file
+        if os.path.exists(raw_video):
+            os.remove(raw_video)
+
+        clean_title = re.sub(r"[^a-zA-Z0-9\s\-_]", "", video_title).strip() or "Viral Short"
         return {
-            "job_id": job_id,
-            "title": f"{title} #shorts",
-            "description": desc,
-            "download_url": f"/download/{job_id}"
+            "status": "success",
+            "title": clean_title,
+            "description": f"{clean_title} #shorts #viral #trending",
+            "download_url": f"/download/{os.path.basename(final_video)}"
         }
 
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="Processing timed out. Try a shorter video.")
+    except HTTPException:
+        raise
     except Exception as e:
-        for p in (raw_path, clip_path):
-            if os.path.exists(p):
-                os.remove(p)
         raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
 
-
-@app.get("/download/{job_id}")
-def download_clip(job_id: str):
-    path = f"{OUT_DIR}/clip_{job_id}.mp4"
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="Clip nahi mili")
-    return FileResponse(path, media_type="video/mp4", filename=f"apexclips_{job_id}.mp4")
-    
+@app.get("/download/{filename}")
+def download_file(filename: str):
+    file_path = os.path.join(OUTPUT_DIR, filename)
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(file_path, media_type="video/mp4", filename=filename)
