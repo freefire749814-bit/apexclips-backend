@@ -17,11 +17,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Output directory
 OUTPUT_DIR = "/tmp/apexclips_outputs"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-# Cookie helper: copy read-only Render secret cookie to writable /tmp/cookies.txt
 SECRET_COOKIE_PATH = "/etc/secrets/cookies.txt"
 WRITABLE_COOKIE_PATH = "/tmp/cookies.txt"
 
@@ -42,6 +40,24 @@ class ClipRequest(BaseModel):
 def root():
     return {"status": "ApexClips Backend is running!"}
 
+def run_ytdlp(url, raw_video, client, use_cookies=False):
+    cmd = [
+        "yt-dlp",
+        "--extractor-args", f"youtube:player_client={client}",
+        "-f", "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/best",
+        "--merge-output-format", "mp4",
+        "--no-playlist",
+        "--get-title",
+        "--print", "after_move:filepath",
+        "-o", raw_video,
+    ]
+    if use_cookies:
+        cookie_file = get_cookie_file()
+        if cookie_file:
+            cmd.extend(["--cookies", cookie_file])
+    cmd.append(url)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+
 @app.post("/generate")
 def generate_clip(req: ClipRequest):
     url = req.url.strip()
@@ -53,32 +69,17 @@ def generate_clip(req: ClipRequest):
     raw_video = os.path.join(OUTPUT_DIR, f"{job_id}_raw.mp4")
     final_video = os.path.join(OUTPUT_DIR, f"{job_id}_short.mp4")
 
-    cookie_file = get_cookie_file()
-
     try:
-        # Step 1: Download video with yt-dlp (using android,web client to bypass blocks)
-        ydl_cmd = [
-            "yt-dlp",
-            "--extractor-args", "youtube:player_client=android,web",
-            "-f", "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/best",
-            "--merge-output-format", "mp4",
-            "--no-playlist",
-            "--get-title",
-            "--print", "after_move:filepath",
-            "-o", raw_video,
-        ]
+        # Step 1: Try android client WITHOUT cookies first (bypasses web block & cookie warning)
+        result = run_ytdlp(url, raw_video, client="android", use_cookies=False)
 
-        if cookie_file:
-            ydl_cmd.extend(["--cookies", cookie_file])
+        # Fallback 1: Try ios client without cookies
+        if result.returncode != 0:
+            result = run_ytdlp(url, raw_video, client="ios", use_cookies=False)
 
-        ydl_cmd.append(url)
-
-        result = subprocess.run(
-            ydl_cmd,
-            capture_output=True,
-            text=True,
-            timeout=120
-        )
+        # Fallback 2: Try web_creator client WITH cookies
+        if result.returncode != 0:
+            result = run_ytdlp(url, raw_video, client="web_creator", use_cookies=True)
 
         if result.returncode != 0:
             err_msg = result.stderr.strip() or result.stdout.strip() or "yt-dlp failed"
@@ -121,7 +122,6 @@ def generate_clip(req: ClipRequest):
         if ff_result.returncode != 0 or not os.path.exists(final_video):
             raise HTTPException(status_code=500, detail=f"FFmpeg error: {ff_result.stderr[-300:]}")
 
-        # Clean up raw file
         if os.path.exists(raw_video):
             os.remove(raw_video)
 
@@ -146,3 +146,4 @@ def download_file(filename: str):
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="File not found")
     return FileResponse(file_path, media_type="video/mp4", filename=filename)
+    
